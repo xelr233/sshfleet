@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -43,13 +44,19 @@ type Server struct {
 	// TailInterval 是模拟 tail 流输出行的间隔;0 用 50ms。
 	TailInterval time.Duration
 
-	handshakes atomic.Int64 // 成功完成的 SSH 握手次数(用于断言连接复用)
-	active     atomic.Int64 // 当前活动会话数
-	maxActive  atomic.Int64 // 峰值并发会话数(用于断言并发度上限)
-	mu         sync.Mutex
-	conns      []net.Conn
-	closed     atomic.Bool
-	wg         sync.WaitGroup
+	// ForwardBindHost 非空时,把 tcpip-forward 请求里的回环绑定地址改写为它。
+	// 仅用于测试:同一台机器上模拟多台主机都能绑定相同端口(如 127.0.0.2)。
+	ForwardBindHost string
+
+	handshakes   atomic.Int64 // 成功完成的 SSH 握手次数(用于断言连接复用)
+	active       atomic.Int64 // 当前活动会话数
+	maxActive    atomic.Int64 // 峰值并发会话数(用于断言并发度上限)
+	directConns  atomic.Int64 // direct-tcpip 通道数(正向转发)
+	forwardConns atomic.Int64 // tcpip-forward 监听收到的连接数(反向转发)
+	mu           sync.Mutex
+	conns        []net.Conn
+	closed       atomic.Bool
+	wg           sync.WaitGroup
 }
 
 // Start 在 127.0.0.1 的随机空闲端口启动服务器。
@@ -118,6 +125,12 @@ func (s *Server) Handshakes() int64 { return s.handshakes.Load() }
 // MaxConcurrent 返回峰值并发会话数(用于断言 batch 的并发度上限)。
 func (s *Server) MaxConcurrent() int64 { return s.maxActive.Load() }
 
+// DirectCount 返回经 direct-tcpip 转发到目标的连接数(正向隧道测试用)。
+func (s *Server) DirectCount() int64 { return s.directConns.Load() }
+
+// ForwardCount 返回 tcpip-forward 远端监听收到的连接数(反向隧道测试用)。
+func (s *Server) ForwardCount() int64 { return s.forwardConns.Load() }
+
 // Close 停止服务器并断开所有活动连接。
 func (s *Server) Close() {
 	if s.closed.Swap(true) {
@@ -157,21 +170,28 @@ func (s *Server) handleConn(nc net.Conn) {
 		return
 	}
 	s.handshakes.Add(1)
-	go ssh.DiscardRequests(reqs)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.handleRequests(sconn, reqs)
+	}()
 	for newCh := range chans {
-		if newCh.ChannelType() != "session" {
-			newCh.Reject(ssh.UnknownChannelType, "仅支持 session")
-			continue
+		switch newCh.ChannelType() {
+		case "session":
+			ch, chReqs, err := newCh.Accept()
+			if err != nil {
+				continue
+			}
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				s.handleSession(ch, chReqs)
+			}()
+		case "direct-tcpip":
+			s.handleDirectTCPIP(newCh)
+		default:
+			newCh.Reject(ssh.UnknownChannelType, "仅支持 session / direct-tcpip")
 		}
-		ch, chReqs, err := newCh.Accept()
-		if err != nil {
-			continue
-		}
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			s.handleSession(ch, chReqs)
-		}()
 	}
 	sconn.Close()
 }
@@ -327,6 +347,205 @@ func (s *Server) runExec(ch ssh.Channel, cmd string, reqs <-chan *ssh.Request) {
 		writeExitStatus(ch, 0)
 	}
 	ch.Close()
+}
+
+// directTCPIPMsg 是 RFC 4254 direct-tcpip 通道请求的负载。
+type directTCPIPMsg struct {
+	Host       string
+	Port       uint32
+	OriginHost string
+	OriginPort uint32
+}
+
+// tcpipForwardMsg 是 tcpip-forward / cancel-tcpip-forward 全局请求的负载。
+type tcpipForwardMsg struct {
+	Addr string
+	Port uint32
+}
+
+// forwardedTCPIPMsg 是 forwarded-tcpip 通道请求的负载。
+type forwardedTCPIPMsg struct {
+	Addr       string
+	Port       uint32
+	OriginAddr string
+	OriginPort uint32
+}
+
+// handleDirectTCPIP 实现 sshtest 侧的 direct-tcpip:连到请求里的目标并双向转发。
+func (s *Server) handleDirectTCPIP(newCh ssh.NewChannel) {
+	var msg directTCPIPMsg
+	if err := ssh.Unmarshal(newCh.ExtraData(), &msg); err != nil {
+		newCh.Reject(ssh.Prohibited, "direct-tcpip 负载非法")
+		return
+	}
+	target, err := net.Dial("tcp", net.JoinHostPort(msg.Host, strconv.Itoa(int(msg.Port))))
+	if err != nil {
+		newCh.Reject(ssh.ConnectionFailed, err.Error())
+		return
+	}
+	ch, reqs, err := newCh.Accept()
+	if err != nil {
+		target.Close()
+		return
+	}
+	s.directConns.Add(1)
+	go ssh.DiscardRequests(reqs)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		relayBoth(ch, target)
+	}()
+}
+
+// handleRequests 处理连接级全局请求:实现 tcpip-forward / cancel-tcpip-forward,
+// 维护该 SSH 连接上的远端监听(反向隧道测试用)。
+func (s *Server) handleRequests(conn *ssh.ServerConn, reqs <-chan *ssh.Request) {
+	var mu sync.Mutex
+	listeners := map[string]net.Listener{}
+	defer func() {
+		mu.Lock()
+		lns := make([]net.Listener, 0, len(listeners))
+		for _, ln := range listeners {
+			lns = append(lns, ln)
+		}
+		listeners = map[string]net.Listener{}
+		mu.Unlock()
+		for _, ln := range lns {
+			_ = ln.Close()
+		}
+	}()
+
+	for req := range reqs {
+		switch req.Type {
+		case "tcpip-forward":
+			var msg tcpipForwardMsg
+			if err := ssh.Unmarshal(req.Payload, &msg); err != nil {
+				req.Reply(false, nil)
+				continue
+			}
+			bindHost := msg.Addr
+			if s.ForwardBindHost != "" && (bindHost == "" || bindHost == "127.0.0.1" || bindHost == "localhost") {
+				bindHost = s.ForwardBindHost
+			}
+			ln, err := net.Listen("tcp", net.JoinHostPort(bindHost, strconv.Itoa(int(msg.Port))))
+			if err != nil {
+				req.Reply(false, nil)
+				continue
+			}
+			port := msg.Port
+			if port == 0 {
+				port = uint32(ln.Addr().(*net.TCPAddr).Port)
+			}
+			key := net.JoinHostPort(msg.Addr, strconv.Itoa(int(port)))
+			mu.Lock()
+			_, exists := listeners[key]
+			if !exists {
+				listeners[key] = ln
+			}
+			mu.Unlock()
+			if exists {
+				_ = ln.Close()
+				req.Reply(false, nil)
+				continue
+			}
+
+			var payload []byte
+			if msg.Port == 0 {
+				payload = ssh.Marshal(struct{ Port uint32 }{port})
+			}
+			req.Reply(true, payload)
+			s.wg.Add(1)
+			go func(ln net.Listener, addr string, port uint32) {
+				defer s.wg.Done()
+				s.serveForwardListener(conn, ln, addr, port)
+			}(ln, msg.Addr, port)
+		case "cancel-tcpip-forward":
+			var msg tcpipForwardMsg
+			if err := ssh.Unmarshal(req.Payload, &msg); err != nil {
+				req.Reply(false, nil)
+				continue
+			}
+			key := net.JoinHostPort(msg.Addr, strconv.Itoa(int(msg.Port)))
+			mu.Lock()
+			ln, ok := listeners[key]
+			if ok {
+				delete(listeners, key)
+			}
+			mu.Unlock()
+			if !ok {
+				req.Reply(false, nil)
+				continue
+			}
+			_ = ln.Close()
+			req.Reply(true, nil)
+		case "keepalive@openssh.com":
+			req.Reply(true, nil)
+		default:
+			if req.WantReply {
+				req.Reply(false, nil)
+			}
+		}
+	}
+}
+
+// serveForwardListener 接受远端监听上的连接,并以 forwarded-tcpip 通道回传给客户端。
+func (s *Server) serveForwardListener(conn *ssh.ServerConn, ln net.Listener, addr string, port uint32) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		s.forwardConns.Add(1)
+		s.wg.Add(1)
+		go func(c net.Conn) {
+			defer s.wg.Done()
+			defer c.Close()
+			originHost, originPort := "127.0.0.1", uint32(1)
+			if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok {
+				originHost = ta.IP.String()
+				if ta.Port > 0 {
+					originPort = uint32(ta.Port)
+				}
+			}
+			payload := ssh.Marshal(forwardedTCPIPMsg{
+				Addr: addr, Port: port, OriginAddr: originHost, OriginPort: originPort,
+			})
+			ch, reqs, err := conn.OpenChannel("forwarded-tcpip", payload)
+			if err != nil {
+				return
+			}
+			go ssh.DiscardRequests(reqs)
+			relayBoth(ch, c)
+		}(c)
+	}
+}
+
+// testCloseWriter 是 TCP 连接与 ssh.Channel 都支持的半关闭能力。
+type testCloseWriter interface {
+	CloseWrite() error
+}
+
+// relayBoth 双向拷贝并在一个方向结束时半关闭另一侧(测试用)。
+func relayBoth(a, b io.ReadWriteCloser) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(b, a)
+		if cw, ok := b.(testCloseWriter); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(a, b)
+		if cw, ok := a.(testCloseWriter); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	wg.Wait()
+	_ = a.Close()
+	_ = b.Close()
 }
 
 // serveSFTP 在通道上跑 SFTP 子系统;Root 非空时把它作为虚拟 "/"。

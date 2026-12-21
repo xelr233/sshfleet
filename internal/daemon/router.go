@@ -15,6 +15,7 @@ import (
 	"github.com/xelr233/sshfleet/internal/protocol"
 	"github.com/xelr233/sshfleet/internal/session"
 	"github.com/xelr233/sshfleet/internal/tail"
+	"github.com/xelr233/sshfleet/internal/tunnel"
 )
 
 // Conn 是 router 对「发起请求的那条客户端连接」所需的最小能力:推送事件、
@@ -36,6 +37,7 @@ type Router struct {
 
 	sessions *session.Manager
 	tails    *tail.Manager
+	tunnels  *tunnel.Manager
 
 	// onTaskStart / onTaskEnd 供 daemon 统计活动任务(空闲退出判定用)。
 	onTaskStart func()
@@ -74,6 +76,7 @@ func NewRouter(p *pool.Pool, cfg *config.File, version string) *Router {
 		started:    time.Now(),
 		sessions:   session.NewManager(),
 		tails:      tail.NewManager(),
+		tunnels:    tunnel.NewManager(p),
 		baseCtx:    ctx,
 		baseCancel: cancel,
 		tasks:      map[string]*taskEntry{},
@@ -102,6 +105,7 @@ func (r *Router) Close() {
 	r.baseCancel()
 	r.tails.StopAll()
 	r.sessions.CloseAll()
+	r.tunnels.CloseAll()
 	r.mu.Lock()
 	for _, t := range r.tasks {
 		if t.cancel != nil {
@@ -155,6 +159,12 @@ func (r *Router) route(ctx context.Context, req *protocol.Request, conn Conn) (*
 		return r.tailStart(ctx, req, conn)
 	case protocol.CmdTailStop:
 		return r.tailStop(req, conn)
+	case protocol.CmdTunnelStart:
+		return r.tunnelStart(ctx, req, conn)
+	case protocol.CmdTunnelStop:
+		return r.tunnelStop(req, conn)
+	case protocol.CmdTunnelList:
+		return protocol.OK(req.ID, r.tunnelList())
 	default:
 		return protocol.Fail(req.ID, protocol.CodeBadRequest, "未知命令 %q", req.Cmd), nil
 	}

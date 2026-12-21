@@ -1,6 +1,6 @@
 ---
 name: sshf
-description: 使用 sshf(sshfleet)CLI 在多台 SSH 主机上批量执行命令与传输文件。覆盖 daemon 生命周期、hosts.yaml 清单管理(含从 ~/.ssh/config 导入)、单机 exec、并发 batch、多机 distribute 分发、持久 shell 会话、流式 tail、SFTP 上传下载,以及输出/退出码约定与常见坑。只要用户提到 sshf、sshfleet、多机/批量 SSH、把文件分发到多台服务器、跨主机 tail 日志、管理 SSH 主机清单,就应使用本技能——即使用户没有明确说出 sshf 这个名字。
+description: 使用 sshf(sshfleet)CLI 在多台 SSH 主机上批量执行命令与传输文件、开 SSH 端口转发隧道。覆盖 daemon 生命周期、hosts.yaml 清单管理(含从 ~/.ssh/config 导入)、单机 exec、并发 batch、多机 distribute 分发、持久 shell 会话、流式 tail、SFTP 上传下载、正向/反向 SSH 隧道(单开/多开、多机与端口段),以及输出/退出码约定与常见坑。只要用户提到 sshf、sshfleet、多机/批量 SSH、把文件分发到多台服务器、跨主机 tail 日志、管理 SSH 主机清单、ssh -L/-R 端口转发或隧道,就应使用本技能——即使用户没有明确说出 sshf 这个名字。
 ---
 
 # sshf — 多机 SSH 运维 CLI
@@ -13,6 +13,7 @@ sshf 的形态是「常驻 daemon + 无状态薄 CLI」:daemon 自己实现 SSH 
 - **daemon 持有连接与凭据**。首次运行任何命令时,CLI 会自动拉起 daemon(首次会略慢),后续复用同一进程与连接池。`sshf status` 可查看池内连接、重连次数、活动任务。
 - **状态目录 `~/.sshfleet/`**：`hosts.yaml`(清单)、`token`(一次性 IPC token,0600)、`daemon.pid`、`daemon.port`。用环境变量 `SSHFLEET_HOME` 可整体改目录(隔离/测试很有用)。
 - **目标机零安装**:只要求目标有 sshd。
+- **隧道也活在 daemon 里**:`sshf tunnel forward/reverse` 默认前台显示连接事件,Ctrl-C 会停止隧道;`--detach` 启动后 CLI 退出、隧道继续运行。用 `sshf tunnel list` 查看、`sshf tunnel stop <id>|--all` 停止。
 - **全局 `--config <path>`**:指向另一个 hosts.yaml,不改默认目录。
 
 ## 标准工作流
@@ -33,6 +34,7 @@ sshf 的形态是「常驻 daemon + 无状态薄 CLI」:daemon 自己实现 SSH 
    sshf hosts test --group prod
    ```
 4. **干活**:`exec` / `batch` / `distribute` / `upload` / `download` / `session` / `tail`。
+   `tunnel` 管理端口转发:先 `sshf tunnel forward --host <h> --listen 8080 --to 80`,或后台跑 `--detach`。
 
 先跑 `hosts test` 再批量操作,能把「主机不可达」和「命令本身失败」两类问题分开。
 
@@ -46,6 +48,9 @@ sshf 的形态是「常驻 daemon + 无状态薄 CLI」:daemon 自己实现 SSH 
 | 单机上传/下载 | `sshf upload <host> <local> <remote>` / `sshf download <host> <remote> <local>` |
 | 持久 shell(cd/env 延续) | `sshf session open <host>` → `send` / `close` / `list` |
 | 跟随远端日志 | `sshf tail <host> <file>` |
+| 正向隧道(ssh -L) | `sshf tunnel forward --group web --listen 127.0.0.1:8080 --to 80` |
+| 反向隧道(ssh -R) | `sshf tunnel reverse --group web --listen 8080 --to 127.0.0.1:80` |
+| 隧道管理 | `sshf tunnel list` / `sshf tunnel stop <id>|--all` |
 | 清单 | `sshf hosts add/list/rm/test/import` |
 | 进程 | `sshf start` / `stop` / `status` |
 
@@ -80,6 +85,19 @@ sshf tail web-1 /var/log/app.log --for 5
 # 断线重连:sshf tail --task <task_id> --since <最后收到的 seq>
 ```
 
+**开 SSH 隧道**(正向等价 `ssh -L`，反向等价 `ssh -R`;`--listen` 是监听端，`--to` 是目标):
+```bash
+sshf tunnel forward --host h1 --listen 127.0.0.1:8080 --to 80            # 本机 8080 → h1 的 127.0.0.1:80
+sshf tunnel forward --group web --listen 127.0.0.1:8080 --to 80          # 一个本机端口 → 一批机器(每连接轮询)
+sshf tunnel forward --group web --listen 127.0.0.1:8000-8009 --to 8000-8009 # 端口段按偏移一一映射
+sshf tunnel forward --group web --strategy per_port --listen 8000-8009 --to 8000-8009 # 每个本地端口固定一台主机
+sshf tunnel reverse --host h1 --listen 8080 --to 127.0.0.1:80           # h1 的 8080 → 本机 80
+sshf tunnel reverse --group web --listen 0.0.0.0:8080 --to 127.0.0.1:80 # 一批机器的同端口 → 本机
+sshf tunnel forward --group web --listen 8080 --to 80 --detach           # 留在 daemon 后台
+sshf tunnel list && sshf tunnel stop tun-1                               # 查看/停止
+```
+默认前台持续打印连接事件,Ctrl-C 会停止隧道;agent/脚本里用 `--detach`,结束时记得 `sshf tunnel stop`。
+
 ## 输出与退出码约定
 
 - **`exec` 用远端命令的退出码作为 CLI 退出码**(连接层失败为 1),便于脚本判断。
@@ -99,6 +117,8 @@ sshf tail web-1 /var/log/app.log --for 5
 - **默认 shell 不硬编码 bash**:命令原样交给目标登录 shell(同 `ssh host cmd`),所以 Windows 目标也能用。需要确定性 shell 时用 `--shell auto|bash|sh|cmd|powershell|pwsh` 或 hosts.yaml 的 `shell` 字段。
 - **Windows 目标输出 GBK 会自动转 UTF-8**,无需手工处理。
 - **输出里的耗时统一保留 1 位小数**:`3.4s` / `412.3ms` / `2m3.4s` / `1h2m3.4s`;协议字段 `duration`、`elapsed`、`latency`、`idle`、`uptime` 都是格式化后的字符串,可直接用正则或数值解析。
+- **SSH 隧道前提**:目标 sshd 需 `AllowTcpForwarding`;反向监听非回环地址还需 `GatewayPorts`。forward 默认每连接轮询主机(`round_robin`)，`--strategy per_port` 才是每个本地端口固定一台主机;监听端口段与目标端口段长度必须一致。`--listen` 不写地址默认 `127.0.0.1`，要对外监听写 `0.0.0.0:port` 或 `:port`。
+- **隧道 --listen/--to 视角不同**:forward 的 `--listen` 在本机、`--to` 在 SSH 主机侧;reverse 的 `--listen` 在每台远端主机、`--to` 在本机。`--to` 省略时端口同 `--listen`、地址为 `127.0.0.1`。
 - **隔离实验**用 `SSHFLEET_HOME=<tmpdir>` 或 `--config <tmp>/hosts.yaml`,不会污染用户真实 `~/.sshfleet/`。
 
 ## 参考

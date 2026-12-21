@@ -238,3 +238,105 @@ type TailLine struct {
 type TailStopParams struct {
 	TaskID string `json:"task_id"`
 }
+
+// ---- tunnel ----
+
+// 隧道方向取值(TunnelStartParams.Direction)。
+const (
+	DirectionForward = "forward"
+	DirectionReverse = "reverse"
+)
+
+// 正向隧道的选路策略(TunnelStartParams.Strategy)。
+const (
+	// TunnelStrategyRoundRobin 每个本地端口的连接在主机间轮询(默认)。
+	TunnelStrategyRoundRobin = "round_robin"
+	// TunnelStrategyPerPort 每个本地端口固定到一台主机(按主机列表顺序分配)。
+	TunnelStrategyPerPort = "per_port"
+)
+
+// PortRange 是闭区间端口段 [From, To]。To 为 0 时等同 From(单端口)。
+type PortRange struct {
+	From int `json:"from"`
+	To   int `json:"to,omitempty"`
+}
+
+// TunnelStartParams 是 tunnel_start 的参数。
+//
+// 两种方向共用一套字段:
+//   - forward: Listen 在本机监听,经选中的 SSH 主机连往 TargetHost:TargetPort。
+//     多台主机时每个新连接按 round-robin 选主机;范围按偏移一一对应。
+//   - reverse: 在每台选中主机的 BindHost 上监听,连往本机 TargetHost:TargetPort。
+type TunnelStartParams struct {
+	Direction   string    `json:"direction"`          // forward / reverse
+	Strategy    string    `json:"strategy,omitempty"` // forward: round_robin / per_port(缺省 round_robin)
+	Sel         HostSel   `json:"sel"`
+	BindHost    string    `json:"bind_host,omitempty"` // 缺省 127.0.0.1
+	ListenPorts PortRange `json:"listen_ports"`
+	TargetHost  string    `json:"target_host,omitempty"` // 缺省 127.0.0.1
+	TargetPorts PortRange `json:"target_ports"`          // 缺省同 listen_ports
+}
+
+// TunnelStartResult 是 tunnel_start 的结果。部分监听失败时仍会启动成功
+// (State=degraded),失败原因在逐个 Listener 的 Err 中。
+type TunnelStartResult struct {
+	TunnelID  string           `json:"tunnel_id"`
+	State     string           `json:"state"` // running / degraded
+	Listeners []TunnelListener `json:"listeners"`
+}
+
+// TunnelListener 是一个监听端的状态。
+type TunnelListener struct {
+	Host   string `json:"host,omitempty"` // 反向监听所在主机;正向监听为 ""
+	Listen string `json:"listen"`         // 监听地址
+	Target string `json:"target"`         // 目标地址(正向为 SSH 主机侧地址,反向为本机地址)
+	State  string `json:"state"`          // running / retrying / failed
+	Err    string `json:"err,omitempty"`
+	Active int    `json:"active"` // 当前活动连接数
+	Total  int64  `json:"total"`  // 累计转发连接数
+}
+
+// TunnelInfo 是 tunnel_list 中的一条隧道。
+type TunnelInfo struct {
+	TunnelID    string           `json:"tunnel_id"`
+	Direction   string           `json:"direction"`
+	Strategy    string           `json:"strategy,omitempty"`
+	State       string           `json:"state"` // running / degraded / failed
+	Hosts       []string         `json:"hosts"`
+	BindHost    string           `json:"bind_host"`
+	ListenPorts PortRange        `json:"listen_ports"`
+	TargetHost  string           `json:"target_host"`
+	TargetPorts PortRange        `json:"target_ports"`
+	StartedAt   time.Time        `json:"started_at"`
+	Elapsed     string           `json:"elapsed"`
+	Active      int              `json:"active"`
+	Total       int64            `json:"total"`
+	Listeners   []TunnelListener `json:"listeners"`
+}
+
+// TunnelListResult 是 tunnel_list 的结果。
+type TunnelListResult struct {
+	Tunnels []TunnelInfo `json:"tunnels"`
+}
+
+// TunnelStopParams 是 tunnel_stop 的参数:指定 TunnelID,或 All 停止全部。
+type TunnelStopParams struct {
+	TunnelID string `json:"tunnel_id,omitempty"`
+	All      bool   `json:"all,omitempty"`
+}
+
+// TunnelStopResult 返回被停止的隧道 id。
+type TunnelStopResult struct {
+	Stopped []string `json:"stopped"`
+}
+
+// TunnelEvent 是隧道事件负载(EventTunnel)。
+type TunnelEvent struct {
+	TunnelID string `json:"tunnel_id"`
+	Kind     string `json:"kind"` // open / close / listener / error
+	Host     string `json:"host,omitempty"`
+	Listen   string `json:"listen,omitempty"`
+	Target   string `json:"target,omitempty"`
+	State    string `json:"state,omitempty"` // listener 事件:监听端状态
+	Err      string `json:"err,omitempty"`
+}

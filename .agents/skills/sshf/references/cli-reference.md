@@ -123,6 +123,49 @@ daemon 空闲(无客户端、无活动任务)会自动退出。**任何命令在
 
 daemon 侧保留环形缓冲(约 2000 行),断线重连用 `--task` + `--since` 从缓冲补回缺口,不丢不重。首次调用会在 stderr 打印 `# task_id=...`。
 
+## 隧道
+
+### `sshf tunnel forward [--host h]... [--group g] --listen <spec> [--to <spec>]`
+
+正向隧道(等价 `ssh -L`):在本机监听,经选中的 SSH 主机连往目标。
+
+| 标志 | 默认 | 说明 |
+|---|---|---|
+| `--host <h>` | — | SSH 主机,可重复/逗号分隔 |
+| `--group <g>` | — | 目标分组(与 `--host` 取并集) |
+| `--listen <spec>` | 必填 | 监听端:`[地址:]端口` 或 `[地址:]起始端口-结束端口`;缺省地址 `127.0.0.1`,写 `0.0.0.0:port` 或 `:port` 监听所有网卡 |
+| `--to <spec>` | 端口同 `--listen`,地址 `127.0.0.1` | 目标端:`[地址:]端口段`;地址是从 SSH 主机视角解析的(通常回环) |
+| `--strategy <kind>` | `round_robin` | `round_robin`:每个连接轮询主机,失败依次尝试下一台;`per_port`:每个本地监听端口固定一台主机(按主机顺序) |
+| `-d, --detach` | false | 启动后立即返回,隧道留在 daemon;缺省前台打印事件,Ctrl-C 停止隧道 |
+
+### `sshf tunnel reverse [--host h]... [--group g] --listen <spec> [--to <spec>]`
+
+反向隧道(等价 `ssh -R`):在每台选中主机的 `--listen` 地址上监听,连往本机 `--to` 目标(`--to` 缺省端口同 `--listen`、地址 `127.0.0.1`)。
+
+- 两个方向的 `--listen`/`--to` 视角不同:forward 的监听在本机、目标在 SSH 主机侧;reverse 的监听在每台远端主机、目标在本机。
+- 反向隧道会给每台选中主机注册相同端口的远端监听,收到连接后经 `forwarded-tcpip` 转到本机目标;SSH 连接断开时远端监听自动退避重连并重新注册。启动时失败的监听端也会在后台重试(隧道以 `degraded` 状态启动,可自动恢复)。
+- 远端 sshd 需 `AllowTcpForwarding`;监听非回环地址还需 `GatewayPorts`。反向隧道只接受 `round_robin`(策略仅对 forward 生效)。
+
+### `sshf tunnel list` / `sshf tunnel stop [tunnel_id] [--all]`
+
+- `list`:列出活动隧道(方向、状态、主机、选路、运行时长、累计/当前连接数)及逐监听端状态;状态 `running` / `degraded`(部分监听失败或重连中)/ `failed`。
+- `stop`:停止指定隧道,或 `--all` 停止全部。隧道由 daemon 常驻持有,不随 CLI 退出;不停止会一直作为活动任务存在(daemon 不会空闲退出)。
+- 默认前台命令会持续接收 `tunnel` 事件(`open` / `close` / `listener` / `error`);`--detach` 启动后不订阅事件,CLI 退出不影响隧道。
+- 端口段两端数量必须一致,例如 `--listen 8000-8009 --to 9000-9009` 表示本地 8000→目标 9000、……、本地 8009→目标 9009。隧道转发连接不计入每主机 4 个会话 channel 上限(见 README §5.3/§5.12)。
+
+### 示例
+
+```bash
+sshf tunnel forward --host h1 --listen 127.0.0.1:8080 --to 80
+sshf tunnel forward --group web --listen 127.0.0.1:8080 --to 80                 # 一个端口 → 一批机器
+sshf tunnel forward --group web --listen 8000-8009 --to 8000-8009               # 端口段一一映射
+sshf tunnel forward --group web --strategy per_port --listen 8000-8009 --to 8000-8009
+sshf tunnel reverse --host h1 --listen 8080 --to 127.0.0.1:80
+sshf tunnel reverse --group web --listen 0.0.0.0:8080 --to 127.0.0.1:80
+sshf tunnel forward --host h1 --listen 8080 --to 80 --detach && sshf tunnel list
+sshf tunnel stop tun-1
+```
+
 ## 补全
 
 `sshf completion <bash|zsh|fish|powershell>` 生成补全脚本到 stdout。
@@ -167,7 +210,7 @@ groups:
 
 ## 协议命令集(v1,CLI 只是它的薄封装)
 
-`status` `exec` `batch` `dist_start` `dist_status` `dist_cancel` `sftp_put` `sftp_get` `session_open` `session_send` `session_close` `session_list` `tail_start` `tail_stop` `hosts_test`。
+`status` `exec` `batch` `dist_start` `dist_status` `dist_cancel` `sftp_put` `sftp_get` `session_open` `session_send` `session_close` `session_list` `tail_start` `tail_stop` `hosts_test` `tunnel_start` `tunnel_stop` `tunnel_list`。
 
 CLI 与(未来的)MCP 工具一一映射到上述命令,SSH 逻辑只在 daemon 内。
 

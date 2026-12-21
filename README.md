@@ -1,6 +1,6 @@
 # sshfleet
 
-> SSH 多机管理 CLI daemon：常驻进程持有连接池，提供多机批量执行、并发文件分发、长连接会话、SFTP 传输。MCP 适配器（供 AI Agent 使用）规划中、尚未实现。
+> SSH 多机管理 CLI daemon：常驻进程持有连接池，提供多机批量执行、并发文件分发、长连接会话、SFTP 传输、SSH 端口转发隧道（正向/反向）。MCP 适配器（供 AI Agent 使用）规划中、尚未实现。
 
 本文档同时是**项目说明**和**开发计划**。里程碑与完成情况见 §9。
 
@@ -17,6 +17,7 @@
 - 单文件向大量机器并发分发（distribute），磁盘只读一次，慢机不阻塞快机，支持逐机断点续传
 - 长连接 shell 会话（cd / 环境变量延续）、流式跟随（tail -f 类）
 - SFTP 单机上传/下载
+- SSH 端口转发隧道：正向（本机监听 → SSH 主机 → 目标）/ 反向（远端监听 → 本机目标）；支持单开、一个端口对一批主机、本地/远端端口段一一映射，以及每端口固定主机的多开模式
 - 常驻连接池，空闲超时自动退出
 - MCP server（stdio）暴露上述能力给 AI Agent（**规划中，未实现**）
 
@@ -62,6 +63,7 @@
 sshfleet/
 ├── cmd/sshf/            # cobra 入口：root / start / stop / status / hosts（含 import）/
 │                        # exec / batch / distribute / session / tail / upload / download /
+│                        # exec / batch / distribute / session / tail / tunnel / upload / download /
 │                        # completion / mcp；CLI 全量中文界面与 help
 ├── internal/
 │   ├── daemon/          # 监听、token 鉴权、请求路由、订阅推送、空闲退出、PID/端口文件
@@ -72,6 +74,7 @@ sshfleet/
 │   ├── dist/            # distribute：有界管道扇出、逐机进度、断点续传
 │   ├── sftp/            # 单机 upload/download（pkg/sftp，带进度回调、offset 续传）
 │   ├── tail/            # 流式跟随（环形缓冲、seq 游标、多客户端订阅）
+│   ├── tunnel/          # SSH 端口转发（正向/反向、多机轮询/per-port、端口段、反向自动重连）
 │   ├── humanize/        # 耗时等展示格式化（耗时统计统一保留 1 位小数）
 │   ├── encoding/        # 远端输出编码（UTF-8 优先、GBK 兜底）
 │   ├── auth/            # 密钥加载（OpenSSH 格式）、agent 适配（unix socket / winio pipe）
@@ -89,7 +92,7 @@ sshfleet/
 
 1. **IPC**：只做 `127.0.0.1:TCP` + token。不抽象 unix socket / named pipe，避免双套代码；token 为 daemon 启动时随机生成、写入 `~/.sshfleet/token`（0600），客户端首字节验证，失败即断开。
 2. **协议**：JSON 行协议（每行一个请求/响应），请求带自增 `id`，响应回带 `id`。流式/长任务（tail、distribute 进度、session 输出）用同连接上的推送事件（`{"id":..,"event":..}`）。
-3. **并发模型**：goroutine per 连接/任务。**禁止**在任务间共享单个 SSH channel；每台机器的并发 SSH channel 数受 pool 内 semaphore 限制（默认每主机 4）。
+3. **并发模型**：goroutine per 连接/任务。**禁止**在任务间共享单个 SSH channel；每台机器的并发 SSH channel 数受 pool 内 semaphore 限制（默认每主机 4）。\n   **隧道例外**：隧道转发的 `direct-tcpip` / `forwarded-tcpip` channel 不计入这个会话名额——转发 channel 不受 sshd `MaxSessions` 约束，若按默认 4 条卡住会把隧道直接堵死；隧道并发由连接生命周期与系统资源决定。
 4. **distribute 扇出**：磁盘只读一次 → chunk 广播到每目标机独立的 `io.Pipe` → 每机 goroutine 从 pipe 读并 SFTP 写。pipe 缓冲即流控边界：慢机只堵自己的缓冲。逐机记录 offset，失败机器续传从 offset 起。
 5. **加密与压缩**：cipher 协商优先 `aes128-gcm@openssh.com` / `aes256-gcm`；**禁用 SSH zlib 压缩**（大文件分发时 CPU 纯浪费，配置里可显式打开）。
 6. **会话延续**：需要 cd/环境变量延续的操作必须用 shell channel（`session.Shell()` + 持久 stdin/stdout 解析），不能依赖 exec channel；exec channel 仅用于无状态单命令。
@@ -98,6 +101,7 @@ sshfleet/
 9. **远程 Windows 目标机**：输出解码 UTF-8 优先、GBK 兜底（M1 不做，见里程碑顺序）。
 10. **耗时展示**：所有耗时统计（exec 单机耗时、batch 逐机与总耗时、SFTP 传输耗时、hosts test 建连延迟、session 空闲时长、daemon uptime）统一走 `internal/humanize.Duration`，**最多保留 1 位小数**：不足 1 秒用毫秒（`412.3ms`），1 分钟内用秒（`3.4s`），更长用 `2m3.4s` / `1h2m3.4s`。不要直接用 `time.Duration.String()`（会输出 `1.234567ms` 这类长尾）。
 11. **默认 shell**：exec/batch 默认**不包裹命令**，把命令原样交给目标机的登录 shell（与 `ssh host cmd` 一致）。目标可能是 Windows `cmd.exe`、PowerShell，也可能是 bash/sh，因此**禁止硬编码 `/bin/bash -c`**。需要确定性 shell 时用主机配置的 `shell` 字段或 `exec --shell` 指定（`auto`/`bash`/`sh`/`cmd`/`powershell`/`pwsh`）；除 `auto` 与 `cmd` 外，命令作为脚本经 stdin 喂给解释器，避免跨 shell 的引号与转义差异（见 `internal/exec/shell.go`）。
+12. **SSH 隧道**：正向 `forward` 在本机监听，经选中的 SSH 主机开 `direct-tcpip` 连到目标；反向 `reverse` 在每台选中主机上通过 `tcpip-forward` 注册远端监听，收到的连接经 `forwarded-tcpip` 转发到本机目标。多主机时默认 `round_robin`（每个新连接轮询主机，单连接失败会依次尝试其它主机）；`per_port` 则让每个本地监听端口固定到一台主机（适合「一段本地端口对应一批机器」的多开）。监听端口段与目标端口段长度必须一致，按起点偏移一一配对。反向监听随 SSH 连接断开自动退避重连并重新注册；启动时失败的远端监听也会在后台重试（隧道以 degraded 状态启动）。隧道由 daemon 常驻持有（计入活动任务，空闲退出不会误杀）；`--detach` 后 CLI 退出不影响隧道，默认前台模式在 Ctrl-C 时会主动发送 `tunnel_stop`。监听地址缺省为 `127.0.0.1`，写 `0.0.0.0` 或 `:port` 才对外。
 
 ## 6. 协议命令集（v1）
 
@@ -112,6 +116,7 @@ sshfleet/
 | `sftp_put` / `sftp_get` | host, local, remote | 单机传输，progress 事件流 |
 | `session_open` / `session_send` / `session_close` / `session_list` | host / session_id / input | 长连接 shell 会话 |
 | `tail_start` / `tail_stop` | host, path / task_id | 远端 `tail -f` 事件流 |
+| `tunnel_start` / `tunnel_stop` / `tunnel_list` | direction, sel, bind_host, listen_ports, target_host, target_ports, strategy / tunnel_id 或 all / — | 端口转发隧道（正向/反向、多机、端口段），事件名 `tunnel` |
 
 CLI 子命令与 MCP 工具一一映射到上述协议命令，**不在 CLI/MCP 层实现任何 SSH 逻辑**。
 
@@ -128,11 +133,16 @@ sshf distribute <local> <remote> [--host h]... [--group g] [--concurrency 16] [-
 sshf upload <host> <local> <remote> / download <host> <remote> <local>
 sshf session open <host> / send <id> <input> / close <id> / list
 sshf tail <host> <file> [--task <id> --since <seq>]  # --task/--since 用于断线重连
+sshf tunnel forward [--host h]... [--group g] --listen <[地址:]端口段> [--to <地址:端口段>] [--strategy round_robin|per_port] [--detach]
+sshf tunnel reverse [--host h]... [--group g] --listen <[地址:]端口段> [--to <地址:端口段>] [--detach]
+sshf tunnel list / sshf tunnel stop <id>|--all     # 隧道常驻 daemon,list 查看状态,stop 显式停止
 sshf completion <bash|zsh|fish|powershell>           # 生成补全脚本
 sshf mcp                              # stdio 模式启动 MCP server（未实现，占位）
 ```
 
 CLI 界面（用法/帮助/补全/参数与选项报错）与命令说明均为中文；`sshf --help` 即完整中文命令树。
+
+隧道语法：`--listen` 是监听端（forward 在本机，reverse 在每台远端主机），`--to` 是目标（forward 为 SSH 主机侧地址，reverse 为本机地址）；二者都接受 `[地址:]端口[-端口]`，不写地址时默认 `127.0.0.1`，写成 `0.0.0.0:port` 或 `:port` 表示监听所有网卡。省略 `--to` 时端口同 `--listen`、地址为 `127.0.0.1`。forward 多主机默认 `--strategy round_robin`（连接轮询主机，失败换下一台）；`--strategy per_port` 把每个本地端口固定到一台主机，适合「一段本地端口对应一批机器」。隧道默认前台运行并持续打印连接事件，Ctrl-C 会停止隧道；`--detach` 启动后留在 daemon 中，后续用 `sshf tunnel list` / `tunnel stop` 管理。
 
 > **远端路径必须写 POSIX 形式**。Git Bash / MSYS2 会在启动 sshf 前把 `/tmp/a.zip` 这类参数自动改写成 `C:/Users/<你>/AppData/Local/Temp/a.zip`，CLI 收到的已不是用户敲的字符串 —— 照原样传输会把文件写进服务器当前目录下的相对路径（`/root/C:/Users/...`），而 `/tmp/a.zip` 被静默忽略。sshf 会拦下这种 Windows 形式远端并给出绕过办法（`MSYS2_ARG_CONV_EXCL='*'`）；目标确为 Windows 主机时加 `--allow-windows-remote`。详见 §10。
 
@@ -190,9 +200,11 @@ CLI 界面（用法/帮助/补全/参数与选项报错）与命令说明均为�
 | M5 | MCP server（stdio） | ⏸ 暂缓（按需求判定非必要） | — |
 | M6 | upload/download、hosts test、GBK 解码 | ✓ 部分 | `9ad9643` |
 
-**测试**：135 项通过，`-race` 干净，三平台交叉编译通过。
+**测试**：158 项通过，`-race` 干净，三平台交叉编译通过。
 
 **里程碑后增补（非里程碑项）**：CLI 全量中文化（用法/帮助/补全/参数与选项报错）、`hosts import`（从 `~/.ssh/config` 导入，`internal/sshconfig`）、GitHub Actions 手动发布工作流（见下「构建与发布」）。
+
+**后续增补：SSH 端口转发隧道**（`sshf tunnel forward/reverse/list/stop`）：正向/反向、单开/多开、一个本地端口对一批主机、端口段与多机一一映射（`round_robin` / `per_port`）、反向监听自动重连；实现见 `internal/tunnel`，协议与 CLI 文档见 §5.12、§6、§7。
 
 ### 实现说明与原案的差异
 
@@ -238,3 +250,4 @@ go build -trimpath -ldflags "-s -w -X main.version=0.2.0" -o dist/sshf ./cmd/ssh
    对 SFTP 而言后果很隐蔽：远端变成 Windows 路径后会在服务器上按相对路径写出 `/root/C:/Users/...`，命令仍然"成功"，用户以为的 `/tmp/a.zip` 根本没被写。
    CLI 无法还原被改写的字符串，因此 `upload` / `download` / `distribute` 在 Git Bash 下遇到 Windows 形式远端会直接报错，并给出 `MSYS2_ARG_CONV_EXCL='*'` / `MSYS_NO_PATHCONV=1` 等绕过办法；目标确实是 Windows 主机时用 `--allow-windows-remote` 显式放行。
    非 MSYS 环境（cmd / PowerShell / Linux）不做参数转换，Windows 形式远端原样放行。
+9. **SSH 隧道的前置条件**：目标 sshd 需开启 `AllowTcpForwarding`；反向隧道监听非回环地址还需 `GatewayPorts`，否则会收到 `tcpip-forward request denied`。自动化场景用 `sshf tunnel ... --detach` 避免前台阻塞，并记得 `sshf tunnel stop <id>|--all` 清理。隧道转发 channel 不计入每主机 `MaxChannels` 会话名额（见 §5.3）。

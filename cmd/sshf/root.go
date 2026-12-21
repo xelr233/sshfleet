@@ -9,7 +9,7 @@ import (
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:     "sshf",
-		Short:   "sshfleet: SSH 多机管理(daemon + 连接池 + 批量执行/分发)",
+		Short:   "sshfleet: SSH 多机管理(daemon + 连接池 + 批量执行/分发/隧道)",
 		Version: version,
 		Long: `sshfleet CLI。
 
@@ -31,6 +31,7 @@ CLI 是无状态薄客户端:连接本机 daemon(未运行时自动拉起),
 		newDownloadCmd(),
 		newSessionCmd(),
 		newTailCmd(),
+		newTunnelCmd(),
 		newMCPCmd(),
 	)
 	// 覆盖 cobra 自动生成的英文界面(用法/帮助/补全/默认标志)。

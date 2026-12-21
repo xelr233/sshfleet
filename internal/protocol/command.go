@@ -26,6 +26,10 @@ const (
 
 	CmdTailStart Command = "tail_start"
 	CmdTailStop  Command = "tail_stop"
+
+	CmdTunnelStart Command = "tunnel_start" // 开启端口转发隧道(正向/反向)
+	CmdTunnelStop  Command = "tunnel_stop"  // 停止隧道
+	CmdTunnelList  Command = "tunnel_list"  // 列出隧道及监听状态
 )
 
 // 事件名。服务端通过同连接推送,见 README §5.2。
@@ -35,4 +39,5 @@ const (
 	EventTailLine   = "tail_line"   // tail 到一行
 	EventDistDone   = "dist_done"   // distribute 单机完成/失败
 	EventSessionEnd = "session_end" // 会话结束(EOF 或远端退出)
+	EventTunnel     = "tunnel"      // 隧道的连接/监听状态事件
 )
